@@ -1,26 +1,101 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg-ivory: #F6F3EC;
+  --surface-paper: #FCFBF8;
+  --surface-washi: #F2EEE4;
+  --surface-muted: #EBE6DA;
+  --ink-black: #1D201E;
+  --ink-muted: #585D59;
+  --indigo-deep: #243856;
+  --vermilion: #D34632;
+  --sakura: #E9C6CB;
+  --moss: #6E7F5C;
+  --border-soft: #DCD8CE;
+}
+
+.dark {
+  --bg-ivory: #141615;
+  --surface-paper: #1C1F1D;
+  --surface-washi: #212523;
+  --surface-muted: #282C29;
+  --ink-black: #F4F1EA;
+  --ink-muted: #A4A9A5;
+  --indigo-deep: #82A3D6;
+  --vermilion: #E96B57;
+  --sakura: #6E4B52;
+  --moss: #93A77C;
+  --border-soft: #2E3330;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-background: var(--bg-ivory);
+  --color-surface: var(--surface-paper);
+  --color-surface-muted: var(--surface-muted);
+  --color-foreground: var(--ink-black);
+  --color-muted: var(--ink-muted);
+  --color-indigo: var(--indigo-deep);
+  --color-vermilion: var(--vermilion);
+  --color-sakura: var(--sakura);
+  --color-moss: var(--moss);
+  --color-border: var(--border-soft);
+  --font-sans: var(--font-dm-sans), var(--font-noto-jp), system-ui, sans-serif;
+  --font-serif: var(--font-dm-serif), Georgia, serif;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--bg-ivory);
+  color: var(--ink-black);
+  font-family: var(--font-dm-sans), var(--font-noto-jp), system-ui, sans-serif;
+  overflow-x: hidden;
+  text-rendering: optimizeLegibility;
+}
+
+/* Tabular numerals for money, dates, weights & counters */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle aged-washi editorial band */
+.washi-band {
+  background-color: var(--surface-washi);
+  background-image: radial-gradient(rgba(36, 56, 86, 0.035) 1px, transparent 0);
+  background-size: 16px 16px;
+}
+
+/* Accessible focus ring (WCAG 2.2 AA) */
+*:focus-visible {
+  outline: 2px solid var(--indigo-deep);
+  outline-offset: 2px;
+}
+
+/* Editorial scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-soft);
+  border-radius: 3px;
+}
+
+/* Print styles for PDF / print-friendly exports */
+@media print {
+  aside,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}
+
+.leaflet-container {
+  font-family: var(--font-dm-sans), var(--font-noto-jp), system-ui, sans-serif;
+  z-index: 1;
 }
