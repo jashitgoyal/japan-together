@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import type {
   TripWorkspaceState,
@@ -117,19 +117,136 @@ export function TripProvider({
   const [isOnline, setIsOnline] = useState(true);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [activeActor, setActiveActor] = useState("Traveller A");
+  const [activeActor, setActiveActorState] = useState("Traveller A");
   const supabaseEnabled = isSupabaseConfigured();
+  const clientIdRef = useRef<string>("");
+  if (!clientIdRef.current) {
+    clientIdRef.current = makeId("client");
+  }
+  const channelRef = useRef<ReturnType<NonNullable<ReturnType<typeof createClient>>["channel"]> | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveStateRef = useRef<TripWorkspaceState | null>(null);
+  const shouldSyncRef = useRef(false);
 
-  // Load initial workspace from IndexedDB (offline-first) & theme preference
+  const setActiveActor = useCallback(
+    (name: string) => {
+      setActiveActorState(name);
+      if (typeof window !== "undefined") {
+        localStorage.setItem(`jt-actor-${tripId}`, name);
+      }
+    },
+    [tripId]
+  );
+
+  const pushWorkspaceToServer = useCallback(
+    async (nextState: TripWorkspaceState, keepalive = false) => {
+      if (!supabaseEnabled) return false;
+      try {
+        const res = await fetch(`/api/trips/${encodeURIComponent(tripId)}/workspace`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state: nextState }),
+          keepalive,
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [supabaseEnabled, tripId]
+  );
+
+  const fetchWorkspaceFromServer = useCallback(async () => {
+    if (!supabaseEnabled) return null;
+    try {
+      const res = await fetch(`/api/trips/${encodeURIComponent(tripId)}/workspace`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { state?: TripWorkspaceState };
+        if (data?.state && typeof data.state === "object" && "trip" in data.state) {
+          return data.state;
+        }
+      }
+      if (res.status === 404) {
+        return "not_found" as const;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [supabaseEnabled, tripId]);
+
+  const scheduleServerSync = useCallback(
+    (nextState: TripWorkspaceState) => {
+      if (!supabaseEnabled || !isOnline) return;
+
+      // Broadcast immediately to any connected collaborators in real time
+      if (channelRef.current) {
+        channelRef.current.send({
+          type: "broadcast",
+          event: "workspace_update",
+          payload: { state: nextState, senderId: clientIdRef.current },
+        });
+      }
+
+      // Debounce persistence to Supabase Postgres
+      pendingSaveStateRef.current = nextState;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = setTimeout(() => {
+        const toSave = pendingSaveStateRef.current;
+        pendingSaveStateRef.current = null;
+        saveTimerRef.current = null;
+        if (toSave) {
+          void pushWorkspaceToServer(toSave);
+        }
+      }, 350);
+    },
+    [supabaseEnabled, isOnline, pushWorkspaceToServer]
+  );
+
+  // Load initial workspace from IndexedDB (fast local cache) and then Supabase (shared source of truth)
   useEffect(() => {
     let mounted = true;
     async function hydrate() {
       const cached = await loadWorkspaceOffline(tripId);
       const queue = await getQueuedMutations();
-      if (mounted) {
-        if (cached) {
-          setState(cached);
+      let initialState = cached ?? createInitialWorkspaceState(tripId);
+
+      if (mounted && cached) {
+        setState(cached);
+      }
+
+      if (typeof window !== "undefined") {
+        const savedActor = localStorage.getItem(`jt-actor-${tripId}`);
+        if (savedActor && initialState.travellers.some((t) => t.display_name === savedActor)) {
+          setActiveActorState(savedActor);
+        } else if (initialState.travellers[0]?.display_name) {
+          setActiveActorState(initialState.travellers[0].display_name);
         }
+      }
+
+      if (supabaseEnabled && (typeof navigator === "undefined" || navigator.onLine)) {
+        const remote = await fetchWorkspaceFromServer();
+        if (mounted && remote && remote !== "not_found") {
+          initialState = remote;
+          setState(remote);
+          await saveWorkspaceOffline(tripId, remote);
+          const savedActor = typeof window !== "undefined" ? localStorage.getItem(`jt-actor-${tripId}`) : null;
+          if (savedActor && remote.travellers.some((t) => t.display_name === savedActor)) {
+            setActiveActorState(savedActor);
+          } else if (remote.travellers[0]?.display_name) {
+            setActiveActorState(remote.travellers[0].display_name);
+          }
+        } else if (mounted && remote === "not_found" && cached) {
+          // Seed server with existing local workspace if this trip hasn't been saved remotely yet
+          void pushWorkspaceToServer(cached);
+        }
+      }
+
+      if (mounted) {
         setPendingSyncCount(queue.length);
         setIsLoaded(true);
       }
@@ -143,27 +260,68 @@ export function TripProvider({
     return () => {
       mounted = false;
     };
-  }, [tripId]);
+  }, [tripId, supabaseEnabled, fetchWorkspaceFromServer, pushWorkspaceToServer]);
 
-  // Monitor online/offline status
+  // Monitor online/offline status & flush pending saves on pagehide
   useEffect(() => {
     if (typeof window === "undefined") return;
     setIsOnline(navigator.onLine);
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      if (pendingSaveStateRef.current) {
+        void pushWorkspaceToServer(pendingSaveStateRef.current);
+        pendingSaveStateRef.current = null;
+      }
+    };
     const onOffline = () => setIsOnline(false);
+    const onPageHide = () => {
+      if (pendingSaveStateRef.current) {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        void pushWorkspaceToServer(pendingSaveStateRef.current, true);
+        pendingSaveStateRef.current = null;
+      }
+    };
+    const onVisibilityChange = async () => {
+      if (document.visibilityState === "visible" && navigator.onLine && supabaseEnabled && !pendingSaveStateRef.current) {
+        const remote = await fetchWorkspaceFromServer();
+        if (remote && remote !== "not_found") {
+          setState(remote);
+          void saveWorkspaceOffline(tripId, remote);
+        }
+      }
+    };
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+  }, [supabaseEnabled, tripId, fetchWorkspaceFromServer, pushWorkspaceToServer]);
 
-  // Persist every state change to IndexedDB & BroadcastChannel (for multi-tab live collab)
+  // Persist every state change to IndexedDB & sync to Supabase when local mutation occurred
   useEffect(() => {
     if (!isLoaded) return;
     saveWorkspaceOffline(tripId, state);
-  }, [state, isLoaded, tripId]);
+    if (shouldSyncRef.current) {
+      shouldSyncRef.current = false;
+      scheduleServerSync(state);
+    }
+  }, [state, isLoaded, tripId, scheduleServerSync]);
+
+  // Keep activeActor valid if travellers are renamed remotely
+  useEffect(() => {
+    if (!state.travellers.length) return;
+    if (!state.travellers.some((t) => t.display_name === activeActor)) {
+      setActiveActor(state.travellers[0].display_name);
+    }
+  }, [state.travellers, activeActor, setActiveActor]);
 
   // Supabase Realtime subscription when configured
   useEffect(() => {
@@ -173,13 +331,25 @@ export function TripProvider({
     const channel = supabase
       .channel(`trip-${tripId}`)
       .on("broadcast", { event: "workspace_update" }, ({ payload }) => {
-        if (payload && typeof payload === "object" && "trip" in payload) {
-          setState(payload as TripWorkspaceState);
+        if (
+          payload &&
+          typeof payload === "object" &&
+          "state" in payload &&
+          (payload as { senderId?: string }).senderId !== clientIdRef.current
+        ) {
+          const incoming = (payload as { state: TripWorkspaceState }).state;
+          if (incoming && typeof incoming === "object" && "trip" in incoming) {
+            setState(incoming);
+            void saveWorkspaceOffline(tripId, incoming);
+          }
         }
       })
       .subscribe();
 
+    channelRef.current = channel;
+
     return () => {
+      channelRef.current = null;
       supabase.removeChannel(channel);
     };
   }, [supabaseEnabled, tripId]);
@@ -228,8 +398,11 @@ export function TripProvider({
             payload: logEntry?.entity_title ?? "",
           }).then(() => setPendingSyncCount((c) => c + 1));
           toast.info(`Saved offline: ${logEntry?.entity_title ?? "Workspace"}`);
-        } else if (logEntry?.entity_title) {
-          toast.success(`${logEntry.action}: ${logEntry.entity_title}`);
+        } else {
+          shouldSyncRef.current = true;
+          if (logEntry?.entity_title) {
+            toast.success(`${logEntry.action}: ${logEntry.entity_title}`);
+          }
         }
         return updated;
       });
@@ -241,9 +414,11 @@ export function TripProvider({
     if (!isOnline) return;
     await clearQueuedMutations();
     setPendingSyncCount(0);
-    setState((prev) => ({ ...prev, lastSyncedAt: new Date().toISOString() }));
-    toast.success("Offline changes synced");
-  }, [isOnline]);
+    const syncedState = { ...state, lastSyncedAt: new Date().toISOString() };
+    setState(syncedState);
+    await pushWorkspaceToServer(syncedState);
+    toast.success("Synced with cloud");
+  }, [isOnline, pushWorkspaceToServer, state]);
 
   const updateTrip = useCallback(
     (patch: Partial<Trip>) =>
@@ -255,15 +430,20 @@ export function TripProvider({
   );
 
   const updateTraveller = useCallback(
-    (id: string, patch: Partial<Traveller>) =>
+    (id: string, patch: Partial<Traveller>) => {
+      const existing = state.travellers.find((t) => t.id === id);
+      if (existing && patch.display_name && existing.display_name === activeActor) {
+        setActiveActor(patch.display_name);
+      }
       commit(
         (prev) => ({
           ...prev,
           travellers: prev.travellers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
         }),
         { action: "Updated", entity_type: "Traveller", entity_title: patch.display_name ?? "Traveller profile" }
-      ),
-    [commit]
+      );
+    },
+    [activeActor, commit, setActiveActor, state.travellers]
   );
 
   const addPlace = useCallback(
@@ -771,6 +951,7 @@ export function TripProvider({
 
   const resetWorkspace = useCallback(() => {
     const fresh = createInitialWorkspaceState(tripId);
+    shouldSyncRef.current = true;
     setState(fresh);
     saveWorkspaceOffline(tripId, fresh);
   }, [tripId]);
